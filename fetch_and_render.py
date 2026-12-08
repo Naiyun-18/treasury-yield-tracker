@@ -138,6 +138,69 @@ def need_fetch_gold(now, gold):
     return ("%d-%02d" % (py, pm)) not in (gold or {}).get("reserves", {})
 
 
+def backfill_history():
+    """【健壮性】每次运行先检测 track 中“早于今天”的历史记录，若 brent/dxy/copper 有缺失则当日补齐。
+    只处理已收盘的确定历史数据，不动当天（当天由采样点逻辑处理）。返回本次补齐条数。"""
+    tr = load_data(TRACK)
+    if not tr:
+        return 0
+    today = today_str()
+    cutoff = (datetime.date.today() - datetime.timedelta(days=95)).isoformat()
+    need = {"brent": False, "dxy": False, "copper": False}
+    for s in tr:
+        d = s.get("date")
+        if d and cutoff <= d < today:
+            try:
+                if datetime.date.fromisoformat(d).weekday() >= 5:  # 跳过周六日（非交易日无行情）
+                    continue
+            except Exception:
+                pass
+            for k in ("brent", "dxy", "copper"):
+                if s.get(k) is None:
+                    need[k] = True
+    if not any(need.values()):
+        return 0
+    fulls = {}
+    if need["brent"]:
+        fulls["brent"] = fetch_brent_series()
+    if need["dxy"]:
+        fulls["dxy"] = fetch_dxy_series()
+        if not fulls["dxy"]:
+            _dl = fetch_dxy_latest()
+            if _dl:
+                fulls["dxy"] = {_dl[0]: _dl[1]}
+    if need["copper"]:
+        fulls["copper"] = fetch_copper_series()
+    filled = 0
+    for s in tr:
+        d = s.get("date")
+        if not d or d >= today:
+            continue
+        for k in ("brent", "dxy", "copper"):
+            if s.get(k) is None and d in fulls.get(k, {}):
+                s[k] = fulls[k][d]
+                filled += 1
+    if filled:
+        save_data(tr, TRACK)
+        print("【历史缺口】已补齐 %d 条" % filled)
+    # 报告数据源也无此日期的残留缺口（无法补齐，仅告警）
+    still = []
+    for s in tr:
+        d = s.get("date")
+        if d and cutoff <= d < today:
+            try:
+                if datetime.date.fromisoformat(d).weekday() >= 5:  # 跳过周六日
+                    continue
+            except Exception:
+                pass
+            for k in ("brent", "dxy", "copper"):
+                if s.get(k) is None:
+                    still.append("%s.%s" % (d, k))
+    if still:
+        print("WARN 近95天交易日仍有历史缺口（数据源无此日期，无法补齐）: %s" % ("，".join(still[:12])), file=sys.stderr)
+    return filled
+
+
 def _api_key():
     k = os.environ.get("IWENCAI_API_KEY", "")
     if not k:
@@ -1070,6 +1133,9 @@ def main():
         else:
             print("WARN 央行购金抓取为空（官网可能未更新），保留旧数据", file=sys.stderr)
     gold_pts = compute_gold_purchases(gold.get("reserves", {}), 12) if gold.get("reserves") else None
+
+    # 【健壮性】先检测并补齐“早先日期”的历史缺口（brent/dxy/copper），再更新当天
+    backfill_history()
 
     kind = sample_kind(now)
 
