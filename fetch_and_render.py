@@ -23,6 +23,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 CLOSE = os.path.join(BASE, "close_data.json")
 INTRADAY = os.path.join(BASE, "intraday_data.json")
 TRACK = os.path.join(BASE, "track_daily.json")
+GOLD = os.path.join(BASE, "gold_reserve.json")
 HTML = os.path.join(BASE, "index.html")
 CLI = os.path.expanduser("~/.openclaw/workspace/skills/hithink-macro-query/scripts/cli.py")
 
@@ -57,6 +58,84 @@ LINKS = {"us2y": "https://finance.baidu.com/bond/global-US2YT",
          "us10y": "https://finance.baidu.com/bond/global-US10YT",
          "us30y": "https://finance.baidu.com/bond/global-US30YT",
          "gold": "https://finance.baidu.com/qf/hjs"}
+
+
+# ===== 图表五：中国央行黄金储备/月度购金（数据源：国家外汇管理局=央行官方储备资产）=====
+def _http_get(url, timeout=25):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+    return urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", errors="ignore")
+
+
+def _find_reserve_data_urls():
+    """外汇管理局外汇储备列表页 -> 各年“官方储备资产”的 html 数据页 URL"""
+    idx = _http_get("https://www.safe.gov.cn/safe/whcb/index.html")
+    year_pages = {}
+    for m in re.finditer(r'href="([^"]+)"[^>]*title="官方储备资产（(\d{4})年）"', idx):
+        year_pages[m.group(2)] = m.group(1)
+    out = {}
+    for year, page in year_pages.items():
+        url = page if page.startswith("http") else "https://www.safe.gov.cn" + page
+        try:
+            pg = _http_get(url)
+            hm = re.search(r'href="([^"]+)"[^>]*>\s*html', pg)
+            if hm:
+                du = hm.group(1)
+                if du.startswith("/"):
+                    du = "https://www.safe.gov.cn" + du
+                out[year] = du
+        except Exception as e:
+            print("WARN gold year page %s: %s" % (year, e), file=sys.stderr)
+    return out
+
+
+def _parse_gold_wan_oz(html):
+    """解析官方储备资产表 -> [万盎司 x12]（每月 2 列 美元/SDR 重复，取每 2 个第 1 个）"""
+    tb = re.search(r'<table.*?</table>', html, re.S)
+    if not tb:
+        return []
+    for r in re.findall(r'<tr.*?</tr>', tb.group(0), re.S):
+        cells = [re.sub(r'<[^>]+>', '', c).replace('&nbsp;', ' ').strip()
+                 for c in re.findall(r'<t[dh][^>]*>(.*?)</t[dh]>', r, re.S)]
+        if '万盎司' in ' '.join(cells):
+            vals = []
+            for c in cells[1:]:
+                m = re.search(r'(\d+)万盎司', c)
+                vals.append(int(m.group(1)) if m else None)
+            return vals[::2]
+    return []
+
+
+def fetch_pbc_gold_reserves():
+    """返回 {YYYY-MM: 万盎司}，来源=外汇管理局（央行官方储备资产）"""
+    urls = _find_reserve_data_urls()
+    reserves = {}
+    for year in sorted(urls)[-3:]:
+        try:
+            monthly = _parse_gold_wan_oz(_http_get(urls[year]))
+            for i, v in enumerate(monthly):
+                if v is not None and i < 12:
+                    reserves["%s-%02d" % (year, i + 1)] = v
+        except Exception as e:
+            print("WARN gold parse %s: %s" % (year, e), file=sys.stderr)
+    return dict(sorted(reserves.items()))
+
+
+def compute_gold_purchases(reserves, n=12):
+    """{YYYY-MM: 万oz} -> [(YYYY-MM, 购金万oz)] 最近 n 个月"""
+    months = sorted(reserves)
+    out = []
+    for i in range(1, len(months)):
+        out.append((months[i], reserves[months[i]] - reserves[months[i - 1]]))
+    return out[-n:]
+
+
+def need_fetch_gold(now, gold):
+    """每月 4 号起，若“上月”黄金储备尚未入库则需抓取；已入库则本月停止检索"""
+    if now.day < 4:
+        return False
+    pm = now.month - 1 if now.month > 1 else 12
+    py = now.year if now.month > 1 else now.year - 1
+    return ("%d-%02d" % (py, pm)) not in (gold or {}).get("reserves", {})
 
 
 def _api_key():
@@ -564,6 +643,54 @@ def render_chart(points, title, subtitle, n_target, x_when, xlab_key="ts"):
     return '<div class="chart-card">%s%s%s</div>' % (header, svg, table)
 
 
+def render_gold_bar(purchases, title, subtitle):
+    """图表五：近12个月中国央行购金量柱状图，单位 10,000 oz（万盎司）。purchases=[(month, wan_oz)]"""
+    if not purchases:
+        return None
+    vals = [v for _, v in purchases]
+    lo, hi = min(vals + [0]), max(vals + [0])
+    span = (hi - lo) or 1
+    ylo, yhi = lo - span * 0.12, hi + span * 0.18
+    W, H, L, R, T, B = 1200, 560, 80, 40, 46, 70
+    iw, ih = W - L - R, H - T - B
+    n = len(purchases)
+
+    def ypx(v):
+        return T + ih - (v - ylo) / (yhi - ylo) * ih
+
+    grid = []
+    for g in range(5):
+        v = ylo + (yhi - ylo) * g / 4
+        gy = ypx(v)
+        grid.append('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#e8e8e8"/>' % (L, gy, W - R, gy))
+        grid.append('<text x="%d" y="%.1f" class="ylab" text-anchor="end">%.0f</text>' % (L - 8, gy + 4, v))
+    zy = ypx(0)
+    grid.append('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#999" stroke-width="1"/>' % (L, zy, W - R, zy))
+
+    bw = iw / n * 0.6
+    bars = []
+    for i, (month, v) in enumerate(purchases):
+        cx = L + iw * (i + 0.5) / n
+        y = ypx(v)
+        h = abs(y - zy)
+        color = "#c0392b" if v < 0 else "#d4af37"
+        bars.append('<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" fill="%s" rx="2"/>'
+                    % (cx - bw / 2, min(y, zy), bw, h, color))
+        bars.append('<text x="%.1f" y="%.1f" class="ylab" text-anchor="middle" style="font-size:11px;fill:#333">%+d</text>'
+                    % (cx, (y - 5) if v >= 0 else (y + h + 13), v))
+        bars.append('<text x="%.1f" y="%d" class="xlab" text-anchor="middle">%s</text>'
+                    % (cx, H - B + 22, month[2:]))
+
+    header = ('<div class="chart-title">%s</div><div class="chart-sub">%s</div>' % (title, subtitle))
+    svg = ('<svg viewBox="0 0 %d %d" class="zoomable" onclick="openZoom(this.closest(\'.chart-card\'))">'
+           '<rect x="0" y="0" width="%d" height="%d" fill="#ffffff"/>%s%s</svg>'
+           % (W, H, W, H, "".join(grid), "".join(bars)))
+
+    rows = "".join("<tr><td>%s</td><td>%s</td></tr>" % (m, ("%+d" % v)) for m, v in reversed(purchases))
+    table = '<table><tr><th>月份</th><th>当月购金（万盎司 / 10,000 oz）</th></tr>%s</table>' % rows
+    return '<div class="chart-card">%s%s%s</div>' % (header, svg, table)
+
+
 def _when_day(ts):
     return ts[5:10]
 
@@ -845,7 +972,7 @@ def save_analysis_cache(html):
         print("WARN analysis cache save: %s" % e, file=sys.stderr)
 
 
-def render(close_pts, intra_pts, track_pts, analysis_html=None):
+def render(close_pts, intra_pts, track_pts, analysis_html=None, gold_pts=None):
     cpts = close_pts[-60:]
     ipts = intra_pts[-60:]
     tpts = track_pts[-90:]
@@ -857,7 +984,8 @@ def render(close_pts, intra_pts, track_pts, analysis_html=None):
             "图表一：伦敦金+美/欧 2Y/10Y（下方附图：布伦特石油＋美元指数＋现货铜）<b>（90采样点，每日更新）</b> &nbsp;·&nbsp; "
             "图表二：伦敦金+主要汇率（每图下方附图含布伦特石油）<b>（90采样点，每工作日更新）</b> &nbsp;·&nbsp; "
             "图表三：美债每日收盘 &nbsp;·&nbsp; "
-            "图表四：盘中每3小时（北京 23:00/02:00/05:00）</div>")
+            "图表四：盘中每3小时（北京 23:00/02:00/05:00） &nbsp;·&nbsp; "
+            "图表五：中国央行近12个月购金量（万盎司，官方储备资产）</div>")
 
     # 顶部最新收盘卡片：伦敦金 + 美债各期限
     rate_cards_html = ""
@@ -902,6 +1030,8 @@ def render(close_pts, intra_pts, track_pts, analysis_html=None):
                      "每美股交易日收盘价 · 横坐标 60 个交易日收盘采样", 60, _when_day) if cpts else None,
         render_chart(ipts, "图表四 · 盘中每3小时利率走势",
                      "交易日（北京 23:00 / 02:00 / 05:00）· 横坐标 60 个采样点（约 20 个交易日）", 60, _when_intra) if ipts else None,
+        render_gold_bar(gold_pts, "图表五 · 中国央行近12个月黄金购金量",
+                        "单位：万盎司（10,000 oz） · 当月购金 = 本月末黄金储备 − 上月末 · 数据来源：中国人民银行/国家外汇管理局官方储备资产（每月7日更新）") if gold_pts else None,
     ]))
 
     body = (analysis_html or ANALYSIS) + rate_cards_html + charts
@@ -930,13 +1060,27 @@ def _upsert_track(track, date, sample):
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     now = datetime.datetime.now()
+
+    # 图表五：中国央行购金刷新（独立于美债采样点；每月4号起查上月数据，查到后本月停止检索）
+    gold = load_data(GOLD) or {"reserves": {}}
+    if need_fetch_gold(now, gold):
+        _res = fetch_pbc_gold_reserves()
+        if _res:
+            gold["reserves"] = _res
+            gold["last_fetch"] = today_str()
+            save_data(gold, GOLD)
+            print("央行购金已更新: %d个月, 最新 %s=%d万oz" % (len(_res), max(_res), _res[max(_res)]))
+        else:
+            print("WARN 央行购金抓取为空（官网可能未更新），保留旧数据", file=sys.stderr)
+    gold_pts = compute_gold_purchases(gold.get("reserves", {}), 12) if gold.get("reserves") else None
+
     kind = sample_kind(now)
 
     if kind is None:
         print("当前时刻非美债盘中/收盘采集点（休市或开盘不采集），跳过抓取，仅渲染页面")
         close = load_data(CLOSE); intra = load_data(INTRADAY); track = load_data(TRACK)
         with open(HTML, "w", encoding="utf-8") as f:
-            f.write(render(close, intra, track, load_analysis_cache()))
+            f.write(render(close, intra, track, load_analysis_cache(), gold_pts))
         print("rendered(existing) -> %s | close=%d intraday=%d track=%d"
               % (HTML, len(close), len(intra), len(track)))
         return
@@ -1053,7 +1197,7 @@ def main():
 
     close = load_data(CLOSE); intra = load_data(INTRADAY); track = load_data(TRACK)
     with open(HTML, "w", encoding="utf-8") as f:
-        f.write(render(close, intra, track, load_analysis_cache()))
+        f.write(render(close, intra, track, load_analysis_cache(), gold_pts))
     print("rendered -> %s | close=%d intraday=%d track=%d | kind=%s latest gold=%.2f 2Y=%.3f 10Y=%.3f"
           % (HTML, len(close), len(intra), len(track), kind,
              fetched.get("gold", 0) or 0, fetched.get("us2y", 0) or 0, fetched.get("us10y", 0) or 0))
