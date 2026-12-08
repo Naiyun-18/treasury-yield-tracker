@@ -219,66 +219,44 @@ def _run_query(q, page=1, limit=20):
 
 
 def fetch_brent_series(days=140):
-    """布伦特原油收盘历史序列 {YYYY-MM-DD: val}（美元/桶）。两步查询：
-    1) 「布伦特原油连续期货收盘价」-> 取有收盘价的最近月活跃合约简称（如 布伦特原油2704）；
-    2) 「{合约简称}从X日到Y日的收盘价」-> 翻页汇总 收盘价[YYYYMMDD] 字段。
-    仅收盘采样时调用。"""
+    """布伦特原油收盘历史序列 {YYYY-MM-DD: val}（美元/桶）。
+    数据源：新浪财经外盘 GlobalFuturesDailyKLine（symbol=OIL）。
+    注：问财“布伦特原油连续”查询已失效（返回沥青/SC原油等杂牌期货），改用新浪稳定源。"""
+    out = {}
     try:
-        j = _run_query("布伦特原油连续期货收盘价", limit=10)
-        best = None
-        for row in j.get("datas") or []:
-            name = row.get("合约简称") or ""
-            m = re.match(r"^布伦特原油(\d{4})$", name)
-            has_px = any(k.startswith("收盘价[") and v is not None
-                         for k, v in row.items() if isinstance(v, (int, float)))
-            if m and has_px:
-                ym = int(m.group(1))
-                if best is None or ym < best[0]:
-                    best = (ym, name)
-        if not best:
-            print("WARN brent: 未找到有收盘价的布伦特活跃合约", file=sys.stderr)
-            return {}
-        name = best[1]
-        end = datetime.date.today()
-        start = end - datetime.timedelta(days=days)
-        q = "%s从%d年%d月%d日到%d年%d月%d日的收盘价" % (
-            name, start.year, start.month, start.day, end.year, end.month, end.day)
-        out = {}
-        page = 1
-        while page <= 15:  # 最多15页防死循环
-            j = _run_query(q, page=page, limit=20)
-            rows = j.get("datas") or []
-            if not rows:
-                break
-            for row in rows:
-                for fk, v in row.items():
-                    if fk.startswith("收盘价[") and v is not None:
-                        raw = fk.replace("收盘价[", "").replace("]", "")
-                        d = ("%s-%s-%s" % (raw[:4], raw[4:6], raw[6:8])) if len(raw) == 8 else raw
-                        try:
-                            out[d] = float(v)
-                        except Exception:
-                            pass
-            if not j.get("has_more"):
-                break
-            page += 1
+        url = ("https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_=/"
+               "GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=OIL")
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn"})
+        txt = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "replace")
+        m = re.search(r'\((\[.*\])\)', txt, re.S)
+        if m:
+            for row in json.loads(m.group(1)):
+                d = row.get("date")
+                c = row.get("close")
+                if d and c not in (None, "", "0.000", "0"):
+                    try:
+                        out[d] = float(c)
+                    except Exception:
+                        pass
         if not out:
-            print("WARN brent: 合约 %s 历史序列为空" % name, file=sys.stderr)
-        return out
+            print("WARN brent: 新浪OIL序列为空", file=sys.stderr)
     except Exception as e:
         print("ERR brent: %s" % e, file=sys.stderr)
-    return {}
+    return out
 
 
 def fetch_dxy_series(days=140):
-    """美元指数(DXY)日收盘历史序列 {YYYY-MM-DD: val}，数据源：东方财富 push2his（100.UDI）。
-    问财外汇接口只返最新一天，历史序列走东财。"""
+    """美元指数(DXY)日收盘序列 {YYYY-MM-DD: val}。
+    优先东方财富 push2his（100.UDI，历史完整）；东财不可用时用新浪 DINIW 实时兜底（仅当天值）。"""
     out = {}
     for _attempt in range(2):
         try:
             url = ("https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=100.UDI"
+                   "&ut=fa5fd1943c7b386f172d6893dbfba10b"
                    "&fields1=f1,f2,f3,f4,f5&fields2=f51,f53&klt=101&fqt=1&end=20500101&lmt=%d" % days)
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0",
+                                                      "Referer": "https://quote.eastmoney.com/"})
             with urllib.request.urlopen(req, timeout=15) as r:
                 j = json.loads(r.read().decode("utf-8", "replace"))
             for line in ((j.get("data") or {}).get("klines") or []):
@@ -289,12 +267,31 @@ def fetch_dxy_series(days=140):
                     except Exception:
                         pass
             if out:
-                break
+                return out
             print("WARN dxy: 东财返回空(第%d次)" % (_attempt + 1), file=sys.stderr)
         except Exception as e:
             print("ERR dxy(第%d次): %s" % (_attempt + 1, e), file=sys.stderr)
             if _attempt < 1:
                 time.sleep(2)
+    # 东财不可用 -> 新浪 DINIW 实时兜底（仅当天值）
+    try:
+        req = urllib.request.Request("https://hq.sinajs.cn/list=DINIW",
+                                     headers={"User-Agent": "Mozilla/5.0",
+                                              "Referer": "https://finance.sina.com.cn"})
+        txt = urllib.request.urlopen(req, timeout=12).read().decode("gbk", "replace")
+        mm = re.search(r'"([^"]*)"', txt)
+        if mm:
+            parts = mm.group(1).split(",")
+            # 格式: 时间,当前价,?,昨收,?,开盘,最高,最低,?,名称,日期
+            if len(parts) >= 11:
+                try:
+                    out[parts[-1]] = float(parts[1])
+                except Exception:
+                    pass
+        if not out:
+            print("WARN dxy: 新浪DINIW兜底也为空", file=sys.stderr)
+    except Exception as e:
+        print("ERR dxy sina: %s" % e, file=sys.stderr)
     return out
 
 
@@ -1098,7 +1095,7 @@ def main():
         _filled = 0
         for s in _tr:
             _d = s.get("date")
-            if _d and _d in brent_full and s.get("brent") is None:
+            if _d and _d in brent_full and (s.get("brent") is None or _d == today_str()):
                 s["brent"] = brent_full[_d]
                 _filled += 1
         if _filled:
@@ -1121,7 +1118,7 @@ def main():
         _filled = 0
         for s in _tr:
             _d = s.get("date")
-            if _d and _d in dxy_full and s.get("dxy") is None:
+            if _d and _d in dxy_full and (s.get("dxy") is None or _d == today_str()):
                 s["dxy"] = dxy_full[_d]
                 _filled += 1
         if _filled:
@@ -1139,7 +1136,7 @@ def main():
         _filled = 0
         for s in _tr:
             _d = s.get("date")
-            if _d and _d in copper_full and s.get("copper") is None:
+            if _d and _d in copper_full and (s.get("copper") is None or _d == today_str()):
                 s["copper"] = copper_full[_d]
                 _filled += 1
         if _filled:
